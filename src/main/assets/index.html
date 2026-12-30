@@ -1,0 +1,315 @@
+<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#eef4f3;--ink:#12302f;--card:#fff;--main:#0f5e63;--gold:#f2b441}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1f20;--ink:#e6f1ef;--card:#163032}}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:sans-serif;line-height:1.8}
+header{background:var(--main);color:#fff;padding:28px 20px;border-bottom:6px solid var(--gold)}h1{margin:0;font-size:26px}
+main{padding:20px;max-width:520px;margin:auto}
+.pick{display:block;border:2px dashed var(--main);border-radius:16px;background:var(--card);padding:32px 12px;text-align:center;font-size:18px;overflow-wrap:anywhere}
+#file{display:none}select,button{width:100%;padding:14px;margin:8px 0;font:inherit;border-radius:12px;border:1px solid var(--main);background:var(--card);color:var(--ink)}
+#go{background:var(--main);color:#fff}#save{background:var(--gold);color:#12302f;border:0}button:disabled{opacity:.5}[hidden]{display:none}
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.8.0/mammoth.browser.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+</head><body>
+<header><h1>مترجم فارسی</h1>ترجمهٔ فایل و کتاب</header>
+<main><label class="pick"><span id="name">انتخاب فایل</span><input id="file" type="file"></label>
+<button id="go">ترجمه کن</button><p id="status" role="status"></p>
+<label>قالب خروجی<select id="format"><option value="docx">Word</option><option value="pdf">PDF</option><option value="epub">EPUB</option><option value="html">HTML</option></select></label>
+<button id="save" hidden>ذخیره خروجی</button></main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+
+function htmlToText(source){
+  const d = new DOMParser().parseFromString(source,'text/html');
+  d.querySelectorAll('script,style,nav').forEach(e=>e.remove());
+  d.querySelectorAll('h1,h2,h3,h4,h5,h6').forEach(h=>h.prepend('#'.repeat(Math.min(+h.tagName[1],3))+' '));
+  d.querySelectorAll('p,div,li,h1,h2,h3,h4,h5,h6,tr,br,blockquote').forEach(e=>e.after('\n\n'));
+  return d.body.textContent.replace(/\n\s*\n+/g,'\n\n').trim();
+}
+async function readPdf(buf){
+  pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  const pdf = await pdfjsLib.getDocument({data:buf}).promise;
+  const pages = [];
+  for (let n=1;n<=pdf.numPages;n++){
+    const content = await (await pdf.getPage(n)).getTextContent();
+    pages.push(content.items.map(i=>i.str+(i.hasEOL?'\n':'')).join(''));
+  }
+  return pages.join('\n').replace(/(\p{L})-\n(?=\p{Ll})/gu,'$1').replace(/([^.!?:"”\n])[ \t]*\n(?!\s*\n)/g,'$1 ');
+}
+async function translate(text){
+  for (let attempt=1;;attempt++){
+    try{
+      const r = await fetch('https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=fa&dt=t',
+        {method:'POST',body:new URLSearchParams({q:text})});
+      if (!r.ok) throw new Error('HTTP '+r.status);
+      return (await r.json())[0].map(x=>x[0]).join('').trim();
+    }catch(e){
+      if (attempt===6) throw new Error('ارتباط با گوگل برقرار نشد؛ کمی بعد دوباره امتحان کنید ('+e.message+')');
+      $('status').textContent='ارتباط قطع شد؛ تلاش دوباره...';
+      await new Promise(ok=>setTimeout(ok,attempt*10000));
+    }
+  }
+}
+async function translateBatches(id,texts){
+  const batches=[]; let cur=[], len=0;
+  for (const t of texts){
+    if (cur.length && len+t.length>3000){batches.push(cur);cur=[];len=0;}
+    cur.push(t); len+=t.length+1;
+  }
+  if (cur.length) batches.push(cur);
+  let done=[];
+  try{ done=JSON.parse(localStorage.getItem(id))||[]; }catch(e){}
+  let next=0, count=batches.filter((b,i)=>done[i]).length, failed=false;
+  const worker=async()=>{
+    while (!failed && next<batches.length){
+      const i=next++;
+      if (done[i]) continue;
+      try{
+        let out=(await translate(batches[i].join('\n'))).split('\n');
+        if (out.length!==batches[i].length){
+          out=[];
+          for (const t of batches[i]) out.push(await translate(t));
+        }
+        done[i]=out;
+      }catch(e){ failed=true; throw e; }
+      try{ localStorage.setItem(id,JSON.stringify(done)); }catch(e){}
+      $('status').textContent=`${++count} از ${batches.length} بخش ترجمه شد`;
+    }
+  };
+  await Promise.all([worker(),worker()]);
+  return done.flat();
+}
+async function keepLayout(file,ext){
+  const docs=[], units=[];
+  const parse=(str,type)=>{
+    let d=new DOMParser().parseFromString(str,type);
+    if (d.querySelector('parsererror')) d=new DOMParser().parseFromString(str,'text/html');
+    return d;
+  };
+  const collect=d=>{
+    const groups=new Map();
+    const walker=d.createTreeWalker(d.documentElement,NodeFilter.SHOW_TEXT);
+    for (let n; (n=walker.nextNode());){
+      const el=n.parentElement;
+      if (el.closest('script,style,code,pre,svg,math')) continue;
+      if (el.closest('a') && /^[\s\d\[\]()*]+$/.test(n.nodeValue)) continue;
+      const key=el.closest('p,h1,h2,h3,h4,h5,h6,li,td,th,blockquote,div,figcaption,caption,dt,dd,title,text')||el;
+      if (!groups.has(key)) groups.set(key,[]);
+      groups.get(key).push(n);
+    }
+    for (const nodes of groups.values()){
+      const text=nodes.map(n=>n.nodeValue).join('').replace(/\s+/g,' ').trim();
+      if (/\p{L}/u.test(text)) units.push({nodes,text});
+    }
+  };
+  const rtl=d=>{
+    const root=d.documentElement;
+    root.setAttribute('dir','rtl'); root.setAttribute('lang','fa');
+    const head=d.querySelector('head');
+    if (head){
+      const style=d.createElementNS(head.namespaceURI,'style');
+      style.textContent='body{direction:rtl;text-align:right}';
+      head.append(style);
+    }
+  };
+  let zip=null, opfPath='', opf=null;
+  if (ext==='epub'){
+    zip=await JSZip.loadAsync(await file.arrayBuffer());
+    const xml=async path=>parse(await zip.file(path).async('string'),'application/xml');
+    opfPath=(await xml('META-INF/container.xml')).querySelector('rootfile').getAttribute('full-path');
+    opf=await xml(opfPath);
+    for (const item of opf.querySelectorAll('manifest > item')){
+      const type=item.getAttribute('media-type');
+      if (!/xhtml|dtbncx/.test(type)) continue;
+      const path=decodeURIComponent(new URL(item.getAttribute('href'),new URL(opfPath,'https://x/')).pathname.slice(1));
+      const d=parse(await zip.file(path).async('string'),'application/xhtml+xml'.replace(/.*/,type.includes('ncx')?'application/xml':'application/xhtml+xml'));
+      docs.push({path,d,page:!type.includes('ncx')}); collect(d);
+    }
+  } else {
+    const d=parse(await file.text(),'text/html');
+    docs.push({d,page:true}); collect(d);
+  }
+  if (!units.length) throw new Error('متنی پیدا نشد');
+  const out=await translateBatches('keep:'+file.name+':'+file.size,units.map(u=>u.text));
+  units.forEach((u,i)=>u.nodes.forEach((n,j)=>n.nodeValue=j?'':out[i]));
+  docs.filter(x=>x.page).forEach(x=>rtl(x.d));
+  if (ext!=='epub'){
+    const d=docs[0].d;
+    d.querySelectorAll('meta[charset],meta[http-equiv="Content-Type" i]').forEach(m=>m.remove());
+    const meta=d.createElement('meta'); meta.setAttribute('charset','utf-8'); d.head.prepend(meta);
+    const bytes=new TextEncoder().encode('<!DOCTYPE html>\n'+d.documentElement.outerHTML);
+    let bin=''; bytes.forEach(b=>bin+=String.fromCharCode(b));
+    return {name:'translation.html',mime:'text/html',data:btoa(bin)};
+  }
+  const serial=d=>new XMLSerializer().serializeToString(d);
+  docs.forEach(x=>zip.file(x.path,serial(x.d)));
+  const spine=opf.querySelector('spine');
+  if (spine) spine.setAttribute('page-progression-direction','rtl');
+  zip.file(opfPath,serial(opf));
+  zip.file('mimetype','application/epub+zip',{compression:'STORE'});
+  return {name:'translation.epub',mime:'application/epub+zip',data:await zip.generateAsync({type:'base64',compression:'DEFLATE'})};
+}
+const b64=bytes=>{let bin='';for(let i=0;i<bytes.length;i+=32768)bin+=String.fromCharCode(...bytes.subarray(i,i+32768));return btoa(bin);};
+const unb64=t=>Uint8Array.from(atob(t),c=>c.charCodeAt(0));
+const W='http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+const DOCX='application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+
+async function keepDocx(file){
+  const zip=await JSZip.loadAsync(await file.arrayBuffer()), docs=[], units=[];
+  for (const path of Object.keys(zip.files).filter(n=>/^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/.test(n))){
+    const d=new DOMParser().parseFromString(await zip.file(path).async('string'),'application/xml');
+    docs.push({path,d});
+    for (const para of d.getElementsByTagNameNS(W,'p')){
+      const nodes=[...para.getElementsByTagNameNS(W,'t')];
+      const text=nodes.map(n=>n.textContent).join('').replace(/\s+/g,' ').trim();
+      if (/\p{L}/u.test(text)) units.push({para,nodes,text});
+    }
+  }
+  if (!units.length) throw new Error('متنی پیدا نشد');
+  const out=await translateBatches('docx:'+file.name+':'+file.size,units.map(u=>u.text));
+  const child=(el,name)=>[...el.children].find(c=>c.localName===name);
+  const add=(props,name,after)=>{
+    if (!child(props,name)) props.insertBefore(props.ownerDocument.createElementNS(W,'w:'+name),[...props.children].find(c=>after.includes(c.localName))||null);
+  };
+  const ensure=(el,name)=>child(el,name)||el.insertBefore(el.ownerDocument.createElementNS(W,'w:'+name),el.firstChild);
+  units.forEach((u,i)=>{
+    u.nodes.forEach((n,j)=>{n.textContent=j?'':out[i]; n.setAttribute('xml:space','preserve');});
+    add(ensure(u.para,'pPr'),'bidi',['adjustRightInd','snapToGrid','spacing','ind','contextualSpacing','jc','outlineLvl','rPr','sectPr','pPrChange']);
+    add(ensure(u.nodes[0].parentNode,'rPr'),'rtl',['cs','em','lang','eastAsianLayout','specVanish','oMath']);
+  });
+  docs.forEach(x=>zip.file(x.path,new XMLSerializer().serializeToString(x.d)));
+  return zip.generateAsync({type:'base64',compression:'DEFLATE'});
+}
+
+async function translateFile(file){
+  const ext=file.name.split('.').pop().toLowerCase().replace('htm','html').replace('htmll','html');
+  if (ext==='docx') return {ext,data:await keepDocx(file)};
+  if (ext==='epub'||ext==='html') return {ext,data:(await keepLayout(file,ext)).data};
+  let text;
+  if (ext==='pdf') text=await readPdf(await file.arrayBuffer());
+  else if (ext==='txt') text=await file.text();
+  else throw new Error('این قالب پشتیبانی نمی‌شود');
+  const html=text.split('\n').filter(l=>l.trim()).map(l=>'<p>'+esc(l)+'</p>').join('');
+  return {ext,data:(await keepLayout(new File([html],file.name),'html')).data};
+}
+
+async function toBody(r){
+  const bytes=unb64(r.data), parse=t=>new DOMParser().parseFromString(t,'text/html');
+  if (r.ext==='docx') return (await mammoth.convertToHtml({arrayBuffer:bytes.buffer})).value;
+  if (r.ext!=='epub') return parse(new TextDecoder().decode(bytes)).body.innerHTML;
+  const zip=await JSZip.loadAsync(bytes), url=(h,base)=>new URL(h,base);
+  const name=u=>decodeURIComponent(u.pathname.slice(1));
+  const xml=async n=>new DOMParser().parseFromString(await zip.file(n).async('string'),'application/xml');
+  const opfPath=(await xml('META-INF/container.xml')).querySelector('rootfile').getAttribute('full-path');
+  const opf=await xml(opfPath), items={};
+  opf.querySelectorAll('manifest > item').forEach(i=>items[i.getAttribute('id')]=url(i.getAttribute('href'),url(opfPath,'https://x/')));
+  let out='';
+  for (const ref of opf.querySelectorAll('spine > itemref')){
+    const at=items[ref.getAttribute('idref')], d=parse(await zip.file(name(at)).async('string'));
+    for (const img of d.querySelectorAll('img')){
+      const src=img.getAttribute('src'), f=src&&zip.file(name(url(src,at)));
+      if (f) img.setAttribute('src',`data:image/${/\.png$/i.test(src)?'png':'jpeg'};base64,`+await f.async('base64'));
+    }
+    out+=d.body.innerHTML;
+  }
+  return out;
+}
+const wrap=body=>`<!DOCTYPE html><html dir="rtl" lang="fa"><head><meta charset="utf-8"><title>ترجمه</title><style>body{direction:rtl;text-align:right;line-height:1.9;font-family:serif}img{max-width:100%}table{border-collapse:collapse}td,th{border:1px solid #999;padding:4px}</style></head><body>${body}</body></html>`;
+
+async function makeDocx(body){
+  const d=new DOMParser().parseFromString(body,'text/html'), zip=new JSZip(), rels=[];
+  const size={H1:36,H2:30,H3:28};
+  async function image(el){
+    const m=(el.getAttribute('src')||'').match(/^data:image\/(png|jpe?g);base64,(.+)$/);
+    if (!m) return '';
+    const pic=new Image(); pic.src=el.getAttribute('src'); await pic.decode();
+    const n=rels.length+1, type=m[1]==='png'?'png':'jpeg';
+    const cx=Math.min(pic.width,550)*9525, cy=Math.round(cx*pic.height/pic.width);
+    zip.file(`word/media/${n}.${type}`,m[2],{base64:true});
+    rels.push(`<Relationship Id="i${n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${n}.${type}"/>`);
+    return `<w:r><w:drawing><wp:inline><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${n}" name="p${n}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${n}" name="p${n}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="i${n}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"/></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`;
+  }
+  const blockSel='p,h1,h2,h3,h4,h5,h6,li,table,div,ul,ol,section,article,blockquote';
+  const para=(runs,sz)=>runs?`<w:p><w:pPr><w:bidi/></w:pPr>${runs.replace(/SZ/g,sz||24)}</w:p>`:'';
+  async function inline(node,bold,italic){
+    if (node.nodeType===3) return node.nodeValue.trim()?`<w:r><w:rPr>${bold?'<w:b/><w:bCs/>':''}${italic?'<w:i/><w:iCs/>':''}<w:sz w:val="SZ"/><w:szCs w:val="SZ"/><w:rtl/></w:rPr><w:t xml:space="preserve">${esc(node.nodeValue)}</w:t></w:r>`:'';
+    if (node.nodeName==='IMG') return image(node);
+    if (/^(SCRIPT|STYLE)$/.test(node.nodeName)) return '';
+    let out='';
+    for (const c of node.childNodes) out+=await inline(c,bold||/^(B|STRONG|TH)$/.test(node.nodeName),italic||/^(I|EM)$/.test(node.nodeName));
+    return out;
+  }
+  async function blocks(root,sz){
+    let out='', runs='';
+    const flush=()=>{out+=para(runs,sz);runs='';};
+    for (const c of root.childNodes){
+      if (c.nodeName==='TABLE'){
+        flush(); let rows='';
+        for (const tr of c.rows){
+          let cells='';
+          for (const td of tr.cells) cells+=`<w:tc><w:tcPr/>${await blocks(td)||'<w:p/>'}</w:tc>`;
+          rows+=`<w:tr>${cells}</w:tr>`;
+        }
+        const line=['top','left','bottom','right','insideH','insideV'].map(x=>`<w:${x} w:val="single" w:sz="4"/>`).join('');
+        out+=`<w:tbl><w:tblPr><w:bidiVisual/><w:tblW w:w="5000" w:type="pct"/><w:tblBorders>${line}</w:tblBorders></w:tblPr><w:tblGrid/>${rows}</w:tbl>`;
+      } else if (c.nodeType===1 && (c.matches(blockSel)||c.querySelector(blockSel))){
+        flush(); out+=await blocks(c,size[c.nodeName]||sz);
+      } else runs+=await inline(c,!!size[root.nodeName],false);
+    }
+    flush(); return out;
+  }
+  const content=await blocks(d.body), x='<?xml version="1.0" encoding="UTF-8"?>';
+  zip.file('[Content_Types].xml',x+'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  zip.file('_rels/.rels',x+'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+  zip.file('word/_rels/document.xml.rels',x+'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'+rels.join('')+'</Relationships>');
+  zip.file('word/document.xml',x+`<w:document xmlns:w="${W}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body>${content}<w:p/></w:body></w:document>`);
+  return zip.generateAsync({type:'base64'});
+}
+async function makeEpub(body){
+  const zip=new JSZip(), x='<?xml version="1.0" encoding="UTF-8"?>', images=[];
+  const d=new DOMParser().parseFromString(wrap(body),'text/html');
+  d.querySelectorAll('script').forEach(e=>e.remove());
+  d.querySelectorAll('img').forEach((img,i)=>{
+    const m=(img.getAttribute('src')||'').match(/^data:(image\/(\w+));base64,(.+)$/);
+    if (!m) return img.remove();
+    const file=`img${i}.${m[2]}`; zip.file(file,m[3],{base64:true});
+    images.push(`<item id="i${i}" href="${file}" media-type="${m[1]}"/>`); img.setAttribute('src',file);
+  });
+  zip.file('mimetype','application/epub+zip',{compression:'STORE'});
+  zip.file('META-INF/container.xml',x+'<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>');
+  zip.file('book.opf',x+`<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">t-${Date.now()}</dc:identifier><dc:title>ترجمه</dc:title><dc:language>fa</dc:language><meta property="dcterms:modified">${new Date().toISOString().slice(0,19)}Z</meta></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/><item id="n" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>${images.join('')}</manifest><spine page-progression-direction="rtl"><itemref idref="c"/></spine></package>`);
+  zip.file('c.xhtml',new XMLSerializer().serializeToString(d));
+  zip.file('nav.xhtml','<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>فهرست</title></head><body><nav epub:type="toc"><ol><li><a href="c.xhtml">متن</a></li></ol></nav></body></html>');
+  return zip.generateAsync({type:'base64'});
+}
+
+let result=null;
+$('file').onchange=()=>{ $('name').textContent=$('file').files[0]?.name||'انتخاب فایل'; result=null; $('save').hidden=true; };
+$('go').onclick=async()=>{
+  const file=$('file').files[0];
+  if (!file) return $('status').textContent='اول یک فایل انتخاب کنید';
+  $('go').disabled=true; $('file').disabled=true; $('save').hidden=true;
+  try{
+    $('status').textContent='در حال خواندن فایل...';
+    result=await translateFile(file);
+    $('status').textContent='ترجمه تمام شد. قالب خروجی را انتخاب و ذخیره کنید.'; $('save').hidden=false;
+  }catch(e){$('status').textContent='خطا: '+e.message+' — برای ادامه دوباره «ترجمه کن» را بزنید';}
+  $('go').disabled=false; $('file').disabled=false;
+};
+$('save').onclick=async()=>{
+  if (!result) return;
+  const f=$('format').value, types={docx:DOCX,epub:'application/epub+zip',html:'text/html'};
+  try{
+    if (f===result.ext && types[f]) return Android.save('translation.'+f,types[f],result.data);
+    const body=await toBody(result);
+    if (f==='pdf') return Android.print(wrap(body));
+    const data=f==='docx'?await makeDocx(body):f==='epub'?await makeEpub(body):b64(new TextEncoder().encode(wrap(body)));
+    Android.save('translation.'+f,types[f],data);
+  }catch(e){$('status').textContent='ساخت خروجی ناموفق بود: '+e.message;}
+};
+</script></body></html>
